@@ -1,0 +1,1574 @@
+// ==WindhawkMod==
+// @id              windows-icon-studio
+// @license         MIT
+// @name            Windows 11 Icon Studio
+// @description     Transforms Windows desktop icons in memory with a single-choice mode menu: Clear (Liquid Glass), Dark, Tinted, Dark Liquid Glass, Light Frosted, Frosted Matte, and Crystal Outline—with 2x2 supersampled rims, Catmull-Rom bicubic resampling, size boost, shortcut arrow removal, and instant live reload.
+// @version         1.7.0
+// @author          NikiMehand
+// @github https://github.com/NikiMehand
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lgdi32 -lcomctl32 -lmsimg32 -luser32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+Windows Icon Studio turns your desktop icons into glass tiles and alternative looks right in memory, without touching your shortcuts, files, or registry. Everything starts off so you can ease into it, and you can pick one mode at a time from the dropdown (Off, Clear, Dark, Tinted, Dark Liquid Glass, Light Frosted, Frosted Matte, or Crystal Outline), choose a tint color when you want one, adjust size boost, hide labels, or strip shortcut arrows and see changes right away.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- icon_mode: off
+  $name: Icon mode
+  $options:
+  - off: Off (Original Windows Icons)
+  - clear: Clear (Liquid Glass)
+  - dark: Dark (Color Icon on Dark Tile)
+  - tinted: Tinted (Monochrome Color Glass)
+  - dark_glass: Dark Liquid Glass (Monochrome)
+  - light_frosted: Light Frosted Glass
+  - frosted_matte: Frosted Matte
+  - crystal_outline: Crystal Outline
+- tint_color: blue
+  $name: Tint color (for Tinted mode)
+  $options:
+  - blue: Blue
+  - purple: Purple
+  - pink: Pink
+  - red: Red
+  - orange: Orange
+  - yellow: Yellow
+  - green: Green
+  - teal: Teal
+  - silver: Silver
+- glass_body_opacity: 20
+  $name: Glass tile opacity (5 to 55)
+- glyph_opacity: 88
+  $name: Glyph opacity (35 to 100)
+- glyph_scale: 72
+  $name: Icon size inside glass tile (55 to 88)
+- text_detail_clarity: 72
+  $name: Ghosted letter and badge clarity (0 to 100)
+- rim_brightness: 92
+  $name: Glass edge catchlight brightness (0 to 100)
+- hide_labels: false
+  $name: Hide all desktop icon labels
+- size_boost: 10
+  $name: Size boost (0 to 18)
+- hide_arrows: false
+  $name: Hide desktop shortcut arrows (works in all modes)
+*/
+// ==/WindhawkModSettings==
+
+#include <windhawk_utils.h>
+#include <windows.h>
+#include <unknwn.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include <functional>
+#include <unordered_map>
+#include <vector>
+
+#ifndef IDO_SHGIOI_LINK
+#define IDO_SHGIOI_LINK 0x0FFFFFFE
+#endif
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
+namespace WindowsIconStudio {
+
+static constexpr int kMaxDrawHooks = 4;
+static constexpr size_t kMaxIconCacheEntries = 256;
+static constexpr size_t kMaxTileCacheEntries = 16;
+static constexpr ULONGLONG kCacheTtlMs = 120000;
+static constexpr UINT kWmRefresh = WM_APP + 0x425;
+static constexpr DWORD kDTT_CALCRECT = 0x00000200;
+
+static constexpr GUID kIID_IImageList =
+    {0x46eb5926, 0x582e, 0x4017, {0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50}};
+
+struct MinimalDttOpts {
+    DWORD dwSize;
+    DWORD dwFlags;
+};
+
+enum IconMode {
+    kModeOff = 0,
+    kModeClear = 1,
+    kModeDark = 2,
+    kModeTinted = 3,
+    kModeDarkGlass = 4,
+    kModeLightFrosted = 5,
+    kModeFrostedMatte = 6,
+    kModeCrystalOutline = 7,
+};
+
+struct RGBf {
+    float r, g, b;
+};
+
+struct Settings {
+    int iconMode = kModeOff;
+    int tintIndex = 0;
+    int bodyOpacity = 20;             // 5..55 (%)
+    int glyphOpacity = 88;            // 35..100 (%)
+    int glyphScale = 72;              // 55..88 (%)
+    int textDetailClarity = 72;       // 0..100 (%)
+    int rimBrightness = 92;           // 0..100 (%)
+    bool hideLabels = false;
+    int sizeBoost = 10;               // 0..18 (%)
+    bool hideArrows = false;
+};
+
+static constexpr RGBf kTintPalette[9] = {
+    { 0.30f, 0.62f, 1.00f }, // Blue
+    { 0.68f, 0.42f, 1.00f }, // Purple
+    { 1.00f, 0.42f, 0.68f }, // Pink
+    { 1.00f, 0.34f, 0.34f }, // Red
+    { 1.00f, 0.60f, 0.24f }, // Orange
+    { 0.98f, 0.84f, 0.28f }, // Yellow
+    { 0.32f, 0.86f, 0.50f }, // Green
+    { 0.24f, 0.84f, 0.84f }, // Teal
+    { 0.86f, 0.88f, 0.92f }, // Silver
+};
+
+struct StylePreset {
+    float bodyAlphaMul;
+    float bodyBase;
+    float domeSheen;
+    float grooveAlpha;
+    float glyphShadowAlpha;
+    float glyphMin;
+    float glyphMax;
+    float glyphEdgeMul;
+    float rimWidthMul;
+    float rimAlphaMul;
+    float catchlightWeight;
+    float shadowAlphaMul;
+    float squircleExp;
+    bool darkGlyphs;
+    bool preserveColor;
+    bool applyTint;
+};
+
+static constexpr StylePreset kStylePresets[8] = {
+    // Off (not used)
+    { 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.023f, 0.00f, 0.00f, 0.00f, 4.7f, false, true,  false },
+    // Clear liquid glass
+    { 0.90f, 0.24f, 0.21f, 0.22f, 0.28f, 0.56f, 0.97f, 0.50f, 0.023f, 1.15f, 0.88f, 1.00f, 4.7f, false, false, false },
+    // Dark tile with original icon colors
+    { 1.75f, 0.07f, 0.11f, 0.28f, 0.34f, 0.00f, 1.00f, 0.18f, 0.022f, 0.82f, 0.72f, 1.30f, 4.7f, false, true,  false },
+    // Tinted glass and matching glyph
+    { 1.30f, 0.20f, 0.18f, 0.24f, 0.28f, 0.52f, 0.98f, 0.44f, 0.023f, 1.05f, 0.84f, 1.10f, 4.7f, false, false, true  },
+    // Dark liquid glass (monochrome)
+    { 1.25f, 0.08f, 0.14f, 0.30f, 0.32f, 0.60f, 0.98f, 0.48f, 0.023f, 1.05f, 0.84f, 1.25f, 4.7f, false, false, false },
+    // Light frosted glass
+    { 1.35f, 0.84f, 0.12f, 0.14f, 0.16f, 0.16f, 0.58f, 0.30f, 0.025f, 0.95f, 0.78f, 0.85f, 4.6f, true,  false, false },
+    // Frosted matte
+    { 1.55f, 0.34f, 0.06f, 0.10f, 0.18f, 0.52f, 0.90f, 0.26f, 0.030f, 0.58f, 0.38f, 1.05f, 4.3f, false, false, false },
+    // Crystal outline
+    { 0.30f, 0.26f, 0.12f, 0.18f, 0.30f, 0.62f, 0.98f, 0.56f, 0.021f, 1.25f, 0.92f, 0.75f, 4.8f, false, false, false },
+};
+
+static SRWLOCK g_cfgLock = SRWLOCK_INIT;
+static Settings g_cfg;
+static uint32_t g_settingsGen = 1;
+
+thread_local bool g_inDesktopPaint = false;
+thread_local bool g_reentrantDraw = false;
+
+static HWND g_desktopLv = nullptr;
+static int g_linkOverlayIdx = -1;
+
+// Remember the link overlay image index per list so we don't keep asking COM.
+static SRWLOCK g_overlayCacheLock = SRWLOCK_INIT;
+static std::unordered_map<uintptr_t, int> g_linkImgIdxCache;
+
+static inline int MinI(int a, int b) { return a < b ? a : b; }
+static inline int MaxI(int a, int b) { return a > b ? a : b; }
+static inline float MinF(float a, float b) { return a < b ? a : b; }
+static inline float MaxF(float a, float b) { return a > b ? a : b; }
+static inline uint8_t MinU8(uint8_t a, uint8_t b) { return a < b ? a : b; }
+static inline int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float ClampF(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float LerpF(float a, float b, float t) { return a + (b - a) * t; }
+static inline float SmoothStep(float e0, float e1, float x) {
+    float t = ClampF((x - e0) / MaxF(e1 - e0, 1e-5f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+static inline uint8_t FloatToByte(float v) {
+    int iv = (int)(ClampF(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+    return (uint8_t)ClampI(iv, 0, 255);
+}
+
+static inline float CubicWeight(float x) {
+    x = std::fabs(x);
+    if (x <= 1.0f) return (1.5f * x - 2.5f) * x * x + 1.0f;
+    if (x < 2.0f) return ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
+    return 0.0f;
+}
+
+static int ParseIconMode(PCWSTR s) {
+    if (!s) return kModeOff;
+    if (_wcsicmp(s, L"clear") == 0) return kModeClear;
+    if (_wcsicmp(s, L"dark") == 0) return kModeDark;
+    if (_wcsicmp(s, L"tinted") == 0) return kModeTinted;
+    if (_wcsicmp(s, L"dark_glass") == 0) return kModeDarkGlass;
+    if (_wcsicmp(s, L"light_frosted") == 0) return kModeLightFrosted;
+    if (_wcsicmp(s, L"frosted_matte") == 0) return kModeFrostedMatte;
+    if (_wcsicmp(s, L"crystal_outline") == 0) return kModeCrystalOutline;
+    return kModeOff;
+}
+
+static int ParseTintColor(PCWSTR s) {
+    if (!s) return 0;
+    if (_wcsicmp(s, L"purple") == 0) return 1;
+    if (_wcsicmp(s, L"pink") == 0) return 2;
+    if (_wcsicmp(s, L"red") == 0) return 3;
+    if (_wcsicmp(s, L"orange") == 0) return 4;
+    if (_wcsicmp(s, L"yellow") == 0) return 5;
+    if (_wcsicmp(s, L"green") == 0) return 6;
+    if (_wcsicmp(s, L"teal") == 0) return 7;
+    if (_wcsicmp(s, L"silver") == 0) return 8;
+    return 0;
+}
+
+static Settings GetSettingsSnapshot(uint32_t* outGen = nullptr) {
+    AcquireSRWLockShared(&g_cfgLock);
+    Settings copy = g_cfg;
+    if (outGen) *outGen = g_settingsGen;
+    ReleaseSRWLockShared(&g_cfgLock);
+    return copy;
+}
+
+static void LoadSettings() {
+    Settings next;
+
+    PCWSTR modeStr = Wh_GetStringSetting(L"icon_mode");
+    next.iconMode = ParseIconMode(modeStr);
+    Wh_FreeStringSetting(modeStr);
+
+    PCWSTR tintStr = Wh_GetStringSetting(L"tint_color");
+    next.tintIndex = ParseTintColor(tintStr);
+    Wh_FreeStringSetting(tintStr);
+
+    next.bodyOpacity = ClampI(Wh_GetIntSetting(L"glass_body_opacity"), 5, 55);
+    next.glyphOpacity = ClampI(Wh_GetIntSetting(L"glyph_opacity"), 35, 100);
+    next.glyphScale = ClampI(Wh_GetIntSetting(L"glyph_scale"), 55, 88);
+    next.textDetailClarity = ClampI(Wh_GetIntSetting(L"text_detail_clarity"), 0, 100);
+    next.rimBrightness = ClampI(Wh_GetIntSetting(L"rim_brightness"), 0, 100);
+    next.hideLabels = Wh_GetIntSetting(L"hide_labels") != 0;
+    next.sizeBoost = ClampI(Wh_GetIntSetting(L"size_boost"), 0, 18);
+    next.hideArrows = Wh_GetIntSetting(L"hide_arrows") != 0;
+
+    AcquireSRWLockExclusive(&g_cfgLock);
+    g_cfg = next;
+    ++g_settingsGen;
+    ReleaseSRWLockExclusive(&g_cfgLock);
+}
+
+static void DisableAllEffectsForUninit() {
+    AcquireSRWLockExclusive(&g_cfgLock);
+    g_cfg.iconMode = kModeOff;
+    g_cfg.hideLabels = false;
+    g_cfg.hideArrows = false;
+    ++g_settingsGen;
+    ReleaseSRWLockExclusive(&g_cfgLock);
+}
+
+// Finding the desktop list view and shortcut overlay index.
+
+static bool HasClassName(HWND hWnd, LPCWSTR target) {
+    WCHAR buf[64];
+    return hWnd && GetClassNameW(hWnd, buf, ARRAYSIZE(buf)) && _wcsicmp(buf, target) == 0;
+}
+
+static bool IsDesktopListView(HWND hWnd) {
+    if (!HasClassName(hWnd, L"SysListView32")) return false;
+    WCHAR title[64];
+    if (!GetWindowTextW(hWnd, title, ARRAYSIZE(title)) || _wcsicmp(title, L"FolderView") != 0) {
+        return false;
+    }
+    HWND defView = GetAncestor(hWnd, GA_PARENT);
+    if (!HasClassName(defView, L"SHELLDLL_DefView")) return false;
+    HWND host = GetAncestor(defView, GA_PARENT);
+    return host && (HasClassName(host, L"Progman") || HasClassName(host, L"WorkerW") || host == GetShellWindow());
+}
+
+static BOOL CALLBACK FindDesktopEnumProc(HWND hWnd, LPARAM lParam) {
+    if (!HasClassName(hWnd, L"WorkerW") && !HasClassName(hWnd, L"Progman")) return TRUE;
+    HWND defView = FindWindowExW(hWnd, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (!defView) return TRUE;
+    HWND lv = FindWindowExW(defView, nullptr, L"SysListView32", L"FolderView");
+    if (!lv) return TRUE;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(lv, &pid) || pid != GetCurrentProcessId()) return TRUE;
+    *(HWND*)lParam = lv;
+    return FALSE;
+}
+
+static HWND LocateDesktopListView() {
+    if (HWND progman = GetShellWindow()) {
+        if (HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            if (HWND lv = FindWindowExW(defView, nullptr, L"SysListView32", L"FolderView")) {
+                DWORD pid = 0;
+                if (GetWindowThreadProcessId(lv, &pid) && pid == GetCurrentProcessId()) {
+                    return lv;
+                }
+            }
+        }
+    }
+    HWND result = nullptr;
+    EnumWindows(FindDesktopEnumProc, (LPARAM)&result);
+    return result;
+}
+
+static void ResolveLinkOverlayIndex() {
+    if (g_linkOverlayIdx > 0) return;
+    if (HMODULE hShell32 = GetModuleHandleW(L"shell32.dll")) {
+        auto pGetOverlay = (int(WINAPI*)(LPCWSTR, int))
+            GetProcAddress(hShell32, "SHGetIconOverlayIndexW");
+        if (pGetOverlay) {
+            int idx = pGetOverlay(nullptr, IDO_SHGIOI_LINK);
+            if (idx > 0) g_linkOverlayIdx = idx;
+        }
+    }
+}
+
+static int GetCachedLinkImageIndex(IImageList* pThis) {
+    if (!pThis || g_linkOverlayIdx <= 0) return -1;
+    uintptr_t key = (uintptr_t)pThis;
+
+    AcquireSRWLockShared(&g_overlayCacheLock);
+    auto it = g_linkImgIdxCache.find(key);
+    if (it != g_linkImgIdxCache.end()) {
+        int val = it->second;
+        ReleaseSRWLockShared(&g_overlayCacheLock);
+        return val;
+    }
+    ReleaseSRWLockShared(&g_overlayCacheLock);
+
+    int imgIdx = -1;
+    if (FAILED(pThis->GetOverlayImage(g_linkOverlayIdx, &imgIdx))) {
+        imgIdx = -1;
+    }
+
+    AcquireSRWLockExclusive(&g_overlayCacheLock);
+    if (g_linkImgIdxCache.size() > 64) {
+        g_linkImgIdxCache.clear();
+    }
+    g_linkImgIdxCache[key] = imgIdx;
+    ReleaseSRWLockExclusive(&g_overlayCacheLock);
+    return imgIdx;
+}
+
+static void ClearOverlayCache() {
+    AcquireSRWLockExclusive(&g_overlayCacheLock);
+    g_linkImgIdxCache.clear();
+    ReleaseSRWLockExclusive(&g_overlayCacheLock);
+}
+
+static bool ShouldSuppressDesktopText(LPCWSTR text, int cch) {
+    if (!text) return false;
+    if (!GetSettingsSnapshot().hideLabels) return false;
+    size_t len = (cch < 0) ? wcslen(text) : (size_t)cch;
+    return len > 0;
+}
+
+// Reusable bitmap buffer so drawing doesn't allocate every time.
+
+static HBITMAP CreateTopDownBGRA(HDC hdcRef, int w, int h, uint32_t** outPixels) {
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(hdcRef, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (outPixels) *outPixels = (uint32_t*)bits;
+    return hBmp;
+}
+
+struct ScratchSurface {
+    HDC hdc = nullptr;
+    HBITMAP hBmp = nullptr;
+    HGDIOBJ hOld = nullptr;
+    uint32_t* bits = nullptr;
+    int w = 0;
+    int h = 0;
+
+    bool Ensure(HDC hdcRef, int reqW, int reqH) {
+        if (hdc && hBmp && bits && w == reqW && h == reqH) return true;
+        Destroy();
+        hdc = CreateCompatibleDC(hdcRef);
+        if (!hdc) return false;
+        hBmp = CreateTopDownBGRA(hdcRef, reqW, reqH, &bits);
+        if (!hBmp || !bits) {
+            Destroy();
+            return false;
+        }
+        hOld = SelectObject(hdc, hBmp);
+        w = reqW;
+        h = reqH;
+        return true;
+    }
+
+    void Destroy() {
+        if (hdc && hOld) {
+            SelectObject(hdc, hOld);
+            hOld = nullptr;
+        }
+        if (hBmp) {
+            DeleteObject(hBmp);
+            hBmp = nullptr;
+        }
+        if (hdc) {
+            DeleteDC(hdc);
+            hdc = nullptr;
+        }
+        bits = nullptr;
+        w = 0;
+        h = 0;
+    }
+};
+
+static SRWLOCK g_blitLock = SRWLOCK_INIT;
+static ScratchSurface g_blitSurface;
+
+// Precomputed 2x2 supersampled squircle tile shapes.
+
+struct TilePixel {
+    float tileCov;
+    float outerShadowA;
+    float baseR, baseG, baseB, baseA;
+    float rimR, rimG, rimB, rimA;
+};
+
+struct GlassTileTemplate {
+    int w = 0;
+    int h = 0;
+    std::vector<TilePixel> px;
+};
+
+struct TileKey {
+    int w;
+    int h;
+    int mode;
+    int tint;
+    int bodyOpacity;
+    int rimBrightness;
+    int boosted;
+
+    bool operator==(const TileKey& o) const {
+        return w == o.w && h == o.h && mode == o.mode && tint == o.tint &&
+               bodyOpacity == o.bodyOpacity && rimBrightness == o.rimBrightness &&
+               boosted == o.boosted;
+    }
+};
+
+struct TileKeyHash {
+    size_t operator()(const TileKey& k) const {
+        size_t h = (size_t)k.w * 73856093u ^ (size_t)k.h * 19349663u;
+        h ^= ((size_t)k.mode << 20) ^ ((size_t)k.tint << 14) ^
+             ((size_t)k.bodyOpacity << 7) ^ ((size_t)k.rimBrightness << 1) ^
+             ((size_t)k.boosted << 26);
+        return h;
+    }
+};
+
+static SRWLOCK g_tileCacheLock = SRWLOCK_INIT;
+static std::unordered_map<TileKey, GlassTileTemplate, TileKeyHash> g_tileCache;
+
+static inline void CompositeOver(float& dstR, float& dstG, float& dstB, float& dstA,
+                                 float srcR, float srcG, float srcB, float srcA) {
+    srcA = ClampF(srcA, 0.0f, 1.0f);
+    if (srcA <= 0.0001f) return;
+    float inv = 1.0f - srcA;
+    dstR = srcR * srcA + dstR * inv;
+    dstG = srcG * srcA + dstG * inv;
+    dstB = srcB * srcA + dstB * inv;
+    dstA = srcA + dstA * inv;
+}
+
+static GlassTileTemplate BuildTileTemplate(int cx, int cy, const Settings& cfg, bool boosted) {
+    GlassTileTemplate tpl;
+    tpl.w = cx;
+    tpl.h = cy;
+    tpl.px.resize((size_t)cx * cy);
+
+    const float S = (float)MinI(cx, cy);
+    const float midX = (float)cx * 0.5f;
+    const float midY = (float)cy * 0.5f;
+    const float halfScale = boosted ? 0.486f : 0.466f;
+    const float halfSize = S * halfScale;
+
+    const int mode = ClampI(cfg.iconMode, 1, 7);
+    const StylePreset& preset = kStylePresets[mode];
+    const RGBf tint = kTintPalette[ClampI(cfg.tintIndex, 0, 8)];
+    const float pExp = preset.squircleExp;
+    const float invP = 1.0f / pExp;
+
+    const float baseBodyAlpha = ClampF(((float)cfg.bodyOpacity / 100.0f) * preset.bodyAlphaMul, 0.04f, 0.86f);
+    const float rimStrength = ClampF((float)cfg.rimBrightness / 100.0f, 0.0f, 1.0f);
+    const float rimWidth = MaxF(1.20f, S * preset.rimWidthMul);
+    const float shadowW = MaxF(1.2f, S * (boosted ? 0.022f : 0.036f));
+
+    static constexpr float kSubOff[2] = { 0.25f, 0.75f };
+
+    for (int y = 0; y < cy; ++y) {
+        const int row = y * cx;
+        for (int x = 0; x < cx; ++x) {
+            TilePixel& tp = tpl.px[row + x];
+            float sumCov = 0.0f, sumSh = 0.0f;
+            float sumBR = 0.0f, sumBG = 0.0f, sumBB = 0.0f, sumBA = 0.0f;
+            float sumRR = 0.0f, sumRG = 0.0f, sumRB = 0.0f, sumRA = 0.0f;
+
+            for (int sy = 0; sy < 2; ++sy) {
+                const float uy = (((float)y + kSubOff[sy]) - midY) / halfSize;
+                const float ay = std::fabs(uy);
+                const float ayP = std::pow(ay, pExp);
+                const float ayPm1 = (ay > 1e-4f) ? std::pow(ay, pExp - 1.0f) : 0.0f;
+
+                for (int sx = 0; sx < 2; ++sx) {
+                    const float ux = (((float)x + kSubOff[sx]) - midX) / halfSize;
+                    const float ax = std::fabs(ux);
+                    const float axP = std::pow(ax, pExp);
+                    const float rho = std::pow(axP + ayP, invP);
+                    const float distPx = (rho - 1.0f) * halfSize;
+
+                    if (distPx > 0.50f) {
+                        float shadowDist = distPx - 0.50f;
+                        if (shadowDist < shadowW) {
+                            float sh = 1.0f - shadowDist / shadowW;
+                            sumSh += sh * sh * (uy > 0.0f ? 0.22f : 0.09f) * preset.shadowAlphaMul;
+                        }
+                        continue;
+                    }
+
+                    sumCov += 1.0f;
+
+                    const float axPm1 = (ax > 1e-4f) ? std::pow(ax, pExp - 1.0f) : 0.0f;
+                    float snx = (ux < 0.0f ? -axPm1 : axPm1);
+                    float sny = (uy < 0.0f ? -ayPm1 : ayPm1);
+                    float nLen = std::sqrt(snx * snx + sny * sny);
+                    if (nLen > 1e-5f) { snx /= nLen; sny /= nLen; } else { snx = 0.0f; sny = 0.0f; }
+
+                    float accR = 0.0f, accG = 0.0f, accB = 0.0f, accA = 0.0f;
+
+                    float edgeThickness = SmoothStep(-halfSize * 0.45f, 0.0f, distPx);
+                    float topDome = SmoothStep(0.55f, -0.98f, uy) * (1.0f - 0.30f * ux * ux);
+                    float bodyA = ClampF(baseBodyAlpha * (0.68f + 0.56f * edgeThickness) + topDome * (0.045f * preset.domeSheen * 4.0f), 0.03f, 0.88f);
+
+                    float bodyTone = ClampF(preset.bodyBase + topDome * preset.domeSheen, 0.05f, 0.94f);
+                    float bR = bodyTone * 0.985f;
+                    float bG = bodyTone * 0.995f;
+                    float bB = ClampF(bodyTone * 1.015f, 0.0f, 1.0f);
+                    if (preset.applyTint) {
+                        bR = ClampF(tint.r * (0.35f + 0.70f * bodyTone), 0.0f, 1.0f);
+                        bG = ClampF(tint.g * (0.35f + 0.70f * bodyTone), 0.0f, 1.0f);
+                        bB = ClampF(tint.b * (0.35f + 0.70f * bodyTone), 0.0f, 1.0f);
+                    }
+                    CompositeOver(accR, accG, accB, accA, bR, bG, bB, bodyA);
+
+                    float grooveOff = distPx + rimWidth * 1.80f;
+                    float groove = std::exp(-(grooveOff * grooveOff) / (rimWidth * rimWidth * 0.78f));
+                    CompositeOver(accR, accG, accB, accA, 0.04f, 0.05f, 0.07f, groove * preset.grooveAlpha);
+
+                    float innerBloom = SmoothStep(-rimWidth * 3.6f, -rimWidth * 0.6f, distPx) *
+                                       (1.0f - SmoothStep(-rimWidth * 0.6f, 0.2f, distPx));
+                    float diag = -0.707107f * snx - 0.707107f * sny;
+                    float cornerCatchlight = LerpF(1.0f - preset.catchlightWeight, 1.0f, diag * diag);
+                    float tlBias = ClampF(diag, 0.0f, 1.0f) * (0.24f * preset.catchlightWeight);
+
+                    float ibR = preset.applyTint ? LerpF(tint.r, 1.0f, 0.45f) : 0.92f;
+                    float ibG = preset.applyTint ? LerpF(tint.g, 1.0f, 0.45f) : 0.94f;
+                    float ibB = preset.applyTint ? LerpF(tint.b, 1.0f, 0.45f) : 0.98f;
+                    CompositeOver(accR, accG, accB, accA, ibR, ibG, ibB,
+                                  innerBloom * (0.05f + 0.14f * cornerCatchlight) * rimStrength);
+
+                    sumBR += accR; sumBG += accG; sumBB += accB; sumBA += accA;
+
+                    float rimOff = distPx + rimWidth * 0.34f;
+                    float rimPeak = std::exp(-(rimOff * rimOff) / (rimWidth * rimWidth * 0.28f));
+                    float rimA = ClampF(rimPeak * (0.24f + 0.72f * cornerCatchlight + tlBias) * rimStrength * preset.rimAlphaMul, 0.0f, 0.96f);
+                    float rimTone = LerpF(0.86f, 1.00f, cornerCatchlight);
+                    float rR = rimTone * 0.99f;
+                    float rG = rimTone;
+                    float rB = ClampF(rimTone + 0.015f, 0.0f, 1.0f);
+                    if (preset.applyTint) {
+                        rR = LerpF(tint.r, 1.0f, 0.58f) * rimTone;
+                        rG = LerpF(tint.g, 1.0f, 0.58f) * rimTone;
+                        rB = LerpF(tint.b, 1.0f, 0.58f) * rimTone;
+                    }
+                    sumRR += rR; sumRG += rG; sumRB += rB; sumRA += rimA;
+                }
+            }
+
+            tp.tileCov = sumCov * 0.25f;
+            tp.outerShadowA = sumSh * 0.25f;
+            if (sumCov > 0.0f) {
+                float invCov = 1.0f / sumCov;
+                tp.baseR = sumBR * invCov;
+                tp.baseG = sumBG * invCov;
+                tp.baseB = sumBB * invCov;
+                tp.baseA = sumBA * invCov;
+                tp.rimR = sumRR * invCov;
+                tp.rimG = sumRG * invCov;
+                tp.rimB = sumRB * invCov;
+                tp.rimA = sumRA * invCov;
+            } else {
+                tp.baseR = tp.baseG = tp.baseB = tp.baseA = 0.0f;
+                tp.rimR = tp.rimG = tp.rimB = tp.rimA = 0.0f;
+            }
+        }
+    }
+
+    return tpl;
+}
+
+static GlassTileTemplate GetOrBuildTileTemplate(int cx, int cy, const Settings& cfg, bool boosted) {
+    const TileKey key{ cx, cy, cfg.iconMode, cfg.tintIndex, cfg.bodyOpacity, cfg.rimBrightness, boosted ? 1 : 0 };
+
+    AcquireSRWLockShared(&g_tileCacheLock);
+    auto it = g_tileCache.find(key);
+    if (it != g_tileCache.end()) {
+        GlassTileTemplate copy = it->second;
+        ReleaseSRWLockShared(&g_tileCacheLock);
+        return copy;
+    }
+    ReleaseSRWLockShared(&g_tileCacheLock);
+
+    GlassTileTemplate built = BuildTileTemplate(cx, cy, cfg, boosted);
+
+    AcquireSRWLockExclusive(&g_tileCacheLock);
+    if (g_tileCache.size() >= kMaxTileCacheEntries) {
+        g_tileCache.clear();
+    }
+    g_tileCache[key] = built;
+    ReleaseSRWLockExclusive(&g_tileCacheLock);
+    return built;
+}
+
+// Cache of finished icons so redraws stay snappy.
+
+struct CachedIcon {
+    int w = 0;
+    int h = 0;
+    bool empty = true;
+    ULONGLONG createdTick = 0;
+    std::vector<uint32_t> bgra;
+};
+
+struct IconKey {
+    uintptr_t imlPtr;
+    int index;
+    int w;
+    int h;
+    UINT overlay;
+    uint32_t gen;
+
+    bool operator==(const IconKey& o) const {
+        return imlPtr == o.imlPtr && index == o.index &&
+               w == o.w && h == o.h && overlay == o.overlay && gen == o.gen;
+    }
+};
+
+struct IconKeyHash {
+    size_t operator()(const IconKey& k) const {
+        size_t h = std::hash<uintptr_t>{}(k.imlPtr);
+        h ^= (size_t)k.index * 2654435761u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= ((size_t)k.w << 16) ^ (size_t)k.h ^ ((size_t)k.overlay << 24) ^ ((size_t)k.gen << 3);
+        return h;
+    }
+};
+
+static SRWLOCK g_iconCacheLock = SRWLOCK_INIT;
+static std::unordered_map<IconKey, CachedIcon, IconKeyHash> g_iconCache;
+
+static void ClearAllCaches() {
+    AcquireSRWLockExclusive(&g_iconCacheLock);
+    g_iconCache.clear();
+    ReleaseSRWLockExclusive(&g_iconCacheLock);
+
+    AcquireSRWLockExclusive(&g_tileCacheLock);
+    g_tileCache.clear();
+    ReleaseSRWLockExclusive(&g_tileCacheLock);
+
+    ClearOverlayCache();
+}
+
+// Resamples the original icon and blends it into the chosen tile style.
+
+static bool RenderModeIcon(const uint32_t* srcPixels, int w, int h,
+                           const Settings& cfg, CachedIcon& out) {
+    out.w = w;
+    out.h = h;
+    out.createdTick = GetTickCount64();
+    const int N = w * h;
+    out.bgra.assign(N, 0);
+    out.empty = true;
+
+    std::vector<float> srcA(N, 0.0f), srcR(N, 0.0f), srcG(N, 0.0f), srcB(N, 0.0f), srcL(N, 0.0f);
+    int minX = w, minY = h, maxX = -1, maxY = -1;
+
+    for (int y = 0; y < h; ++y) {
+        int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            uint32_t px = srcPixels[row + x];
+            uint8_t a8 = (uint8_t)((px >> 24) & 0xFF);
+            if (a8 == 0) continue;
+
+            float a = (float)a8 / 255.0f;
+            float invA = 255.0f / (float)a8;
+            float r = ClampF(((float)((px >> 16) & 0xFF) * invA) / 255.0f, 0.0f, 1.0f);
+            float g = ClampF(((float)((px >> 8) & 0xFF) * invA) / 255.0f, 0.0f, 1.0f);
+            float b = ClampF(((float)(px & 0xFF) * invA) / 255.0f, 0.0f, 1.0f);
+            float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+
+            int i = row + x;
+            srcA[i] = a; srcR[i] = r; srcG[i] = g; srcB[i] = b; srcL[i] = l;
+            if (a8 > 16) {
+                out.empty = false;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+        }
+    }
+
+    if (out.empty || maxX < minX || maxY < minY) {
+        out.empty = true;
+        return true;
+    }
+
+    const int bw = maxX - minX + 1;
+    const int bh = maxY - minY + 1;
+
+    int borderTotal = 0, borderOpaque = 0;
+    float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+    auto inspectBorder = [&](int bx, int by) {
+        int idx = by * w + bx;
+        ++borderTotal;
+        if (srcA[idx] > 0.70f) {
+            ++borderOpaque;
+            sumR += srcR[idx]; sumG += srcG[idx]; sumB += srcB[idx];
+        }
+    };
+
+    int bx0 = minX + bw / 6, bx1 = maxX - bw / 6;
+    int by0 = minY + bh / 6, by1 = maxY - bh / 6;
+    if (bx1 < bx0) { bx0 = minX; bx1 = maxX; }
+    if (by1 < by0) { by0 = minY; by1 = maxY; }
+    for (int x = bx0; x <= bx1; ++x) { inspectBorder(x, minY); inspectBorder(x, maxY); }
+    for (int y = by0; y <= by1; ++y) { inspectBorder(minX, y); inspectBorder(maxX, y); }
+
+    const float aspect = (float)bw / (float)bh;
+    const float borderRatio = borderTotal > 0 ? ((float)borderOpaque / (float)borderTotal) : 0.0f;
+    const bool isSquareTile = (bw >= 14 && bh >= 14 && aspect >= 0.75f && aspect <= 1.35f && borderRatio > 0.68f);
+
+    std::vector<uint8_t> isBg(N, 0);
+    float bgAvgLuma = 0.0f;
+    int bgCount = 0;
+
+    if (isSquareTile && borderOpaque > 0) {
+        const float seedR = sumR / (float)borderOpaque;
+        const float seedG = sumG / (float)borderOpaque;
+        const float seedB = sumB / (float)borderOpaque;
+        constexpr float kSeedInitSq = 0.25f * 0.25f * 3.0f;
+        constexpr float kStepSq = 0.072f * 0.072f * 3.0f;
+        constexpr float kSeedMaxSq = 0.31f * 0.31f * 3.0f;
+
+        std::vector<int> queue;
+        queue.reserve((size_t)bw * bh);
+
+        auto trySeed = [&](int sx, int sy) {
+            int idx = sy * w + sx;
+            if (isBg[idx] || srcA[idx] < 0.25f) return;
+            float dr = srcR[idx] - seedR;
+            float dg = srcG[idx] - seedG;
+            float db = srcB[idx] - seedB;
+            if ((dr * dr + dg * dg + db * db) < kSeedInitSq) {
+                isBg[idx] = 1;
+                queue.push_back(idx);
+            }
+        };
+
+        for (int x = minX; x <= maxX; ++x) { trySeed(x, minY); trySeed(x, maxY); }
+        for (int y = minY; y <= maxY; ++y) { trySeed(minX, y); trySeed(maxX, y); }
+
+        size_t head = 0;
+        const int dx4[4] = { -1, 1, 0, 0 };
+        const int dy4[4] = { 0, 0, -1, 1 };
+
+        while (head < queue.size()) {
+            int cur = queue[head++];
+            int px = cur % w;
+            int py = cur / w;
+            bgAvgLuma += srcL[cur];
+            ++bgCount;
+
+            for (int k = 0; k < 4; ++k) {
+                int nx = px + dx4[k];
+                int ny = py + dy4[k];
+                if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
+                int nIdx = ny * w + nx;
+                if (isBg[nIdx] || srcA[nIdx] < 0.20f) continue;
+
+                float ndr = srcR[nIdx] - srcR[cur];
+                float ndg = srcG[nIdx] - srcG[cur];
+                float ndb = srcB[nIdx] - srcB[cur];
+                if ((ndr * ndr + ndg * ndg + ndb * ndb) >= kStepSq) continue;
+
+                float sdr = srcR[nIdx] - seedR;
+                float sdg = srcG[nIdx] - seedG;
+                float sdb = srcB[nIdx] - seedB;
+                if ((sdr * sdr + sdg * sdg + sdb * sdb) < kSeedMaxSq) {
+                    isBg[nIdx] = 1;
+                    queue.push_back(nIdx);
+                }
+            }
+        }
+
+        if (bgCount > (int)((float)(bw * bh) * 0.86f)) {
+            std::fill(isBg.begin(), isBg.end(), (uint8_t)0);
+            bgCount = 0;
+        } else if (bgCount > 0) {
+            bgAvgLuma /= (float)bgCount;
+        }
+    }
+
+    int fgMinX = w, fgMinY = h, fgMaxX = -1, fgMaxY = -1;
+    for (int y = minY; y <= maxY; ++y) {
+        int row = y * w;
+        for (int x = minX; x <= maxX; ++x) {
+            int i = row + x;
+            if (srcA[i] < 0.10f || isBg[i]) continue;
+            if (x < fgMinX) fgMinX = x;
+            if (x > fgMaxX) fgMaxX = x;
+            if (y < fgMinY) fgMinY = y;
+            if (y > fgMaxY) fgMaxY = y;
+        }
+    }
+    if (fgMaxX < fgMinX || fgMaxY < fgMinY) {
+        fgMinX = minX; fgMaxX = maxX; fgMinY = minY; fgMaxY = maxY;
+    }
+
+    const bool softSquareCrop = (isSquareTile && bgCount == 0);
+    const bool boosted = (cfg.sizeBoost > 0);
+    const float boostRatio = (float)cfg.sizeBoost / 100.0f;
+
+    const int fgW = fgMaxX - fgMinX + 1;
+    const int fgH = fgMaxY - fgMinY + 1;
+
+    const float tileDiameter = (float)MinI(w, h) * (boosted ? 0.972f : 0.932f);
+    const float userScaleRatio = ClampF((float)cfg.glyphScale / 100.0f + boostRatio, 0.55f, 0.94f);
+    const float targetRatio = softSquareCrop ? MinF(userScaleRatio + 0.04f, 0.94f) : userScaleRatio;
+    const float scale = (tileDiameter * targetRatio) / MaxF((float)MaxI(fgW, fgH), 1.0f);
+    const float invScale = 1.0f / MaxF(scale, 1e-4f);
+
+    const float dstCx = (float)w * 0.5f;
+    const float dstCy = (float)h * 0.5f;
+    const float srcCx = ((float)fgMinX + (float)fgMaxX + 1.0f) * 0.5f;
+    const float srcCy = ((float)fgMinY + (float)fgMaxY + 1.0f) * 0.5f;
+
+    std::vector<float> resA(N, 0.0f), resR(N, 0.0f), resG(N, 0.0f), resB(N, 0.0f), resL(N, 0.0f);
+
+    auto getSrcPremul = [&](int sx, int sy, float& oa, float& orP, float& ogP, float& obP) {
+        if (sx < fgMinX || sx > fgMaxX || sy < fgMinY || sy > fgMaxY) {
+            oa = orP = ogP = obP = 0.0f;
+            return;
+        }
+        int idx = sy * w + sx;
+        if (isBg[idx] || srcA[idx] <= 0.001f) {
+            oa = orP = ogP = obP = 0.0f;
+            return;
+        }
+        float a = srcA[idx];
+        if (softSquareCrop) {
+            float nx = ((float)(sx - fgMinX) + 0.5f) / (float)fgW * 2.0f - 1.0f;
+            float ny = ((float)(sy - fgMinY) + 0.5f) / (float)fgH * 2.0f - 1.0f;
+            float ax2 = nx * nx;
+            float ay2 = ny * ny;
+            float rho4 = ax2 * ax2 + ay2 * ay2;
+            a *= (1.0f - SmoothStep(0.45f, 0.98f, rho4));
+        }
+        oa = a;
+        orP = srcR[idx] * a;
+        ogP = srcG[idx] * a;
+        obP = srcB[idx] * a;
+    };
+
+    float minL = 1.0f, maxL = 0.0f;
+
+    for (int dy = 0; dy < h; ++dy) {
+        float sy = srcCy + (((float)dy + 0.5f) - dstCy) * invScale - 0.5f;
+        if (sy < (float)fgMinY - 1.5f || sy > (float)fgMaxY + 1.5f) continue;
+        int iy = (int)std::floor(sy);
+        float fy = sy - (float)iy;
+        float wy[4] = {
+            CubicWeight(fy + 1.0f),
+            CubicWeight(fy),
+            CubicWeight(fy - 1.0f),
+            CubicWeight(fy - 2.0f)
+        };
+        int dstRow = dy * w;
+
+        for (int dx = 0; dx < w; ++dx) {
+            float sx = srcCx + (((float)dx + 0.5f) - dstCx) * invScale - 0.5f;
+            if (sx < (float)fgMinX - 1.5f || sx > (float)fgMaxX + 1.5f) continue;
+            int ix = (int)std::floor(sx);
+            float fx = sx - (float)ix;
+            float wx[4] = {
+                CubicWeight(fx + 1.0f),
+                CubicWeight(fx),
+                CubicWeight(fx - 1.0f),
+                CubicWeight(fx - 2.0f)
+            };
+
+            float accA = 0.0f, accR = 0.0f, accG = 0.0f, accB = 0.0f;
+            float maxNbrA = 0.0f;
+
+            for (int j = 0; j < 4; ++j) {
+                float wRow = wy[j];
+                if (std::fabs(wRow) < 1e-6f) continue;
+                int syIdx = iy - 1 + j;
+                for (int i = 0; i < 4; ++i) {
+                    float wTot = wRow * wx[i];
+                    if (std::fabs(wTot) < 1e-6f) continue;
+                    float sa, srP, sgP, sbP;
+                    getSrcPremul(ix - 1 + i, syIdx, sa, srP, sgP, sbP);
+                    if (i >= 1 && i <= 2 && j >= 1 && j <= 2 && sa > maxNbrA) {
+                        maxNbrA = sa;
+                    }
+                    accA += sa * wTot;
+                    accR += srP * wTot;
+                    accG += sgP * wTot;
+                    accB += sbP * wTot;
+                }
+            }
+
+            float outA = ClampF(accA, 0.0f, maxNbrA);
+            if (outA < 0.01f) continue;
+            float outR = ClampF(accR / MaxF(accA, 1e-4f), 0.0f, 1.0f);
+            float outG = ClampF(accG / MaxF(accA, 1e-4f), 0.0f, 1.0f);
+            float outB = ClampF(accB / MaxF(accA, 1e-4f), 0.0f, 1.0f);
+            float outL = 0.2126f * outR + 0.7152f * outG + 0.0722f * outB;
+
+            int di = dstRow + dx;
+            resA[di] = outA; resR[di] = outR; resG[di] = outG; resB[di] = outB; resL[di] = outL;
+            if (outA > 0.20f) {
+                if (outL < minL) minL = outL;
+                if (outL > maxL) maxL = outL;
+            }
+        }
+    }
+
+    const float lSpan = MaxF(maxL - minL, 0.16f);
+    const bool darkLogoOnWhite = (bgCount > 0 && bgAvgLuma > 0.68f);
+    const float textClarity = ClampF((float)cfg.textDetailClarity / 100.0f, 0.0f, 1.0f);
+
+    std::vector<float> gLuma(N, 0.0f), gFillA(N, 0.0f), gEdgeA(N, 0.0f), gStrokeDetail(N, 0.0f);
+
+    for (int y = 0; y < h; ++y) {
+        int yU = ClampI(y - 1, 0, h - 1) * w;
+        int yC = y * w;
+        int yD = ClampI(y + 1, 0, h - 1) * w;
+
+        for (int x = 0; x < w; ++x) {
+            int i = yC + x;
+            float a = resA[i];
+            if (a < 0.008f) continue;
+
+            int xL = ClampI(x - 1, 0, w - 1);
+            int xR = ClampI(x + 1, 0, w - 1);
+
+            float blurL = (resL[yU + xL] + 2.0f * resL[yU + x] + resL[yU + xR] +
+                           2.0f * resL[yC + xL] + 4.0f * resL[i] + 2.0f * resL[yC + xR] +
+                           resL[yD + xL] + 2.0f * resL[yD + x] + resL[yD + xR]) * (1.0f / 16.0f);
+            float highFreq = resL[i] - blurL;
+            float sharpL = ClampF(resL[i] + highFreq * (0.65f + 1.05f * textClarity), 0.0f, 1.0f);
+
+            auto gradCh = [&](const std::vector<float>& ch) -> float {
+                float gx = (ch[yU + xR] + 2.0f * ch[yC + xR] + ch[yD + xR]) -
+                           (ch[yU + xL] + 2.0f * ch[yC + xL] + ch[yD + xL]);
+                float gy = (ch[yD + xL] + 2.0f * ch[yD + x] + ch[yD + xR]) -
+                           (ch[yU + xL] + 2.0f * ch[yU + x] + ch[yU + xR]);
+                return std::sqrt(gx * gx + gy * gy) * 0.25f;
+            };
+            float colorEdge = ClampF(MaxF(gradCh(resR), MaxF(gradCh(resG), gradCh(resB))), 0.0f, 1.0f);
+
+            float mGx = (resA[yU + xR] + 2.0f * resA[yC + xR] + resA[yD + xR]) -
+                        (resA[yU + xL] + 2.0f * resA[yC + xL] + resA[yD + xL]);
+            float mGy = (resA[yD + xL] + 2.0f * resA[yD + x] + resA[yD + xR]) -
+                        (resA[yU + xL] + 2.0f * resA[yU + x] + resA[yU + xR]);
+            float rimEdge = ClampF(std::sqrt(mGx * mGx + mGy * mGy) * 0.24f, 0.0f, 1.0f);
+            float bevelTL = ClampF((-mGx - mGy) * 0.16f, 0.0f, 1.0f);
+
+            float normL = ClampF((sharpL - minL) / lSpan, 0.0f, 1.0f);
+            if (darkLogoOnWhite) {
+                normL = LerpF(0.32f, 0.88f, 1.0f - normL);
+            }
+
+            float tonal = ClampF(0.46f * sharpL + 0.54f * normL, 0.0f, 1.0f);
+            tonal = LerpF(tonal, tonal * tonal * (3.0f - 2.0f * tonal), 0.42f);
+
+            gLuma[i] = ClampF(tonal + bevelTL * 0.10f, 0.0f, 1.0f);
+            gFillA[i] = ClampF(a * LerpF(0.68f, 0.96f, tonal * 0.62f + colorEdge * 0.38f), 0.0f, 1.0f);
+            gEdgeA[i] = ClampF(a * SmoothStep(0.15f, 0.72f, MaxF(colorEdge * 0.82f, rimEdge * 0.90f)) * 0.76f, 0.0f, 1.0f);
+
+            float strokeMag = MaxF(std::fabs(highFreq) * 3.2f, colorEdge * 0.72f);
+            float strokeMask = SmoothStep(0.08f, 0.44f, strokeMag) * a * textClarity;
+            gStrokeDetail[i] = (highFreq >= 0.0f ? 1.0f : -1.0f) * strokeMask;
+        }
+    }
+
+    const GlassTileTemplate tpl = GetOrBuildTileTemplate(w, h, cfg, boosted);
+    const StylePreset& preset = kStylePresets[ClampI(cfg.iconMode, 1, 7)];
+    const RGBf tint = kTintPalette[ClampI(cfg.tintIndex, 0, 8)];
+    const float glyphStrength = ClampF((float)cfg.glyphOpacity / 100.0f, 0.35f, 1.00f);
+
+    for (int y = 0; y < h; ++y) {
+        const int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            const int idx = row + x;
+            const TilePixel& tp = tpl.px[idx];
+
+            if (tp.tileCov <= 0.001f) {
+                if (tp.outerShadowA > 0.002f) {
+                    uint8_t aB = FloatToByte(tp.outerShadowA);
+                    out.bgra[idx] = ((uint32_t)aB << 24);
+                } else {
+                    out.bgra[idx] = 0;
+                }
+                continue;
+            }
+
+            float accR = tp.baseR;
+            float accG = tp.baseG;
+            float accB = tp.baseB;
+            float accA = tp.baseA;
+
+            if (y > 0) {
+                float shFill = gFillA[(y - 1) * w + x];
+                if (shFill > 0.02f) {
+                    CompositeOver(accR, accG, accB, accA, 0.02f, 0.02f, 0.04f, shFill * preset.glyphShadowAlpha);
+                }
+            }
+
+            if (preset.preserveColor) {
+                // Keep the icon's original colors over the dark tile.
+                float cA = resA[idx] * glyphStrength;
+                if (cA > 0.002f) {
+                    CompositeOver(accR, accG, accB, accA, resR[idx], resG[idx], resB[idx], cA);
+                }
+            } else {
+                float gFill = gFillA[idx] * glyphStrength;
+                if (gFill > 0.002f) {
+                    float t = preset.darkGlyphs ? (1.0f - gLuma[idx]) : gLuma[idx];
+                    float gVal = LerpF(preset.glyphMin, preset.glyphMax, t);
+                    float gR = gVal * 0.99f;
+                    float gG = gVal;
+                    float gB = ClampF(gVal * 1.015f, 0.0f, 1.0f);
+                    if (preset.applyTint) {
+                        gR = LerpF(tint.r * gVal, 0.98f * gVal, 0.35f);
+                        gG = LerpF(tint.g * gVal, 0.98f * gVal, 0.35f);
+                        gB = LerpF(tint.b * gVal, 0.98f * gVal, 0.35f);
+                    }
+                    CompositeOver(accR, accG, accB, accA, gR, gG, gB, gFill * 0.90f);
+                }
+
+                float sd = gStrokeDetail[idx];
+                if (std::fabs(sd) > 0.01f) {
+                    float alpha = ClampF(std::fabs(sd) * 0.44f, 0.0f, 0.48f);
+                    if (sd > 0.0f) {
+                        float lit = preset.darkGlyphs ? 0.14f : 0.99f;
+                        CompositeOver(accR, accG, accB, accA, lit, lit, ClampF(lit + 0.01f, 0.0f, 1.0f), alpha);
+                    } else {
+                        float dim = preset.darkGlyphs ? 0.92f : 0.16f;
+                        CompositeOver(accR, accG, accB, accA, dim, dim, ClampF(dim + 0.02f, 0.0f, 1.0f), alpha * 0.78f);
+                    }
+                }
+            }
+
+            float gEdge = gEdgeA[idx] * ClampF(glyphStrength * preset.glyphEdgeMul, 0.0f, 0.62f);
+            if (gEdge > 0.002f) {
+                float eTone = preset.darkGlyphs ? 0.18f : 0.97f;
+                CompositeOver(accR, accG, accB, accA, eTone, eTone, ClampF(eTone + 0.02f, 0.0f, 1.0f), gEdge);
+            }
+
+            if (tp.rimA > 0.002f) {
+                CompositeOver(accR, accG, accB, accA, tp.rimR, tp.rimG, tp.rimB, tp.rimA);
+            }
+
+            float finalA = ClampF(accA * tp.tileCov, 0.0f, 1.0f);
+            uint8_t aB = FloatToByte(finalA);
+            uint8_t rB = MinU8(FloatToByte(ClampF(accR * tp.tileCov, 0.0f, 1.0f)), aB);
+            uint8_t gB = MinU8(FloatToByte(ClampF(accG * tp.tileCov, 0.0f, 1.0f)), aB);
+            uint8_t bB = MinU8(FloatToByte(ClampF(accB * tp.tileCov, 0.0f, 1.0f)), aB);
+
+            out.bgra[idx] = ((uint32_t)aB << 24) | ((uint32_t)rB << 16) |
+                            ((uint32_t)gB << 8) | (uint32_t)bB;
+        }
+    }
+
+    return true;
+}
+
+// Hooking image list draws so we can strip arrows or swap in the glass tile.
+
+using IImageList_Draw_t = HRESULT (STDMETHODCALLTYPE*)(IImageList*, IMAGELISTDRAWPARAMS*);
+static void* g_hookTargets[kMaxDrawHooks] = {};
+static IImageList_Draw_t g_origDraw[kMaxDrawHooks] = {};
+static int g_hookCount = 0;
+
+static HRESULT DrawModeIcon(int slot, IImageList* pThis, IMAGELISTDRAWPARAMS* pimldp);
+
+template <int Slot>
+static HRESULT STDMETHODCALLTYPE IImageList_Draw_Hook(IImageList* pThis, IMAGELISTDRAWPARAMS* pimldp) {
+    return DrawModeIcon(Slot, pThis, pimldp);
+}
+
+static bool CaptureNativeIconDIB(IImageList_Draw_t origDraw, IImageList* pThis,
+                                 const IMAGELISTDRAWPARAMS* baseParams, int capW, int capH,
+                                 UINT effectiveOverlay, std::vector<uint32_t>& outPixels) {
+    HDC hScreen = GetDC(nullptr);
+    HDC hMemDC = CreateCompatibleDC(hScreen);
+    uint32_t* bits = nullptr;
+    HBITMAP hBmp = CreateTopDownBGRA(hScreen, capW, capH, &bits);
+    ReleaseDC(nullptr, hScreen);
+
+    if (!hMemDC || !hBmp || !bits) {
+        if (hBmp) DeleteObject(hBmp);
+        if (hMemDC) DeleteDC(hMemDC);
+        return false;
+    }
+
+    HGDIOBJ hOld = SelectObject(hMemDC, hBmp);
+    const size_t byteCount = (size_t)capW * capH * 4;
+    std::memset(bits, 0, byteCount);
+
+    IMAGELISTDRAWPARAMS cap = *baseParams;
+    cap.cbSize = sizeof(IMAGELISTDRAWPARAMS);
+    cap.hdcDst = hMemDC;
+    cap.x = 0;
+    cap.y = 0;
+    cap.cx = capW;
+    cap.cy = capH;
+    cap.rgbBk = CLR_NONE;
+    cap.rgbFg = CLR_NONE;
+    cap.fStyle = (baseParams->fStyle & ~(ILD_SELECTED | ILD_BLEND25 | ILD_BLEND50 | ILD_FOCUS | ILD_MASK | ILD_OVERLAYMASK))
+                 | effectiveOverlay | ILD_TRANSPARENT;
+
+    g_reentrantDraw = true;
+    HRESULT hr = origDraw(pThis, &cap);
+    g_reentrantDraw = false;
+
+    if (FAILED(hr)) {
+        SelectObject(hMemDC, hOld);
+        DeleteObject(hBmp);
+        DeleteDC(hMemDC);
+        return false;
+    }
+
+    bool hasAlpha = false, hasColor = false;
+    const int total = capW * capH;
+    for (int i = 0; i < total; ++i) {
+        if ((bits[i] >> 24) != 0) { hasAlpha = true; break; }
+        if ((bits[i] & 0x00FFFFFF) != 0) hasColor = true;
+    }
+    if (!hasAlpha && hasColor) {
+        uint32_t* maskBits = nullptr;
+        HBITMAP hMaskBmp = CreateTopDownBGRA(hMemDC, capW, capH, &maskBits);
+        if (hMaskBmp && maskBits) {
+            std::memset(maskBits, 0xFF, byteCount);
+            HGDIOBJ hPrev = SelectObject(hMemDC, hMaskBmp);
+
+            IMAGELISTDRAWPARAMS maskCap = cap;
+            maskCap.fStyle = ILD_MASK;
+            g_reentrantDraw = true;
+            origDraw(pThis, &maskCap);
+            g_reentrantDraw = false;
+
+            SelectObject(hMemDC, hPrev);
+            for (int i = 0; i < total; ++i) {
+                bits[i] = ((maskBits[i] & 0xFF) < 128) ? (bits[i] | 0xFF000000u) : 0;
+            }
+            DeleteObject(hMaskBmp);
+        }
+    }
+
+    outPixels.assign(bits, bits + total);
+
+    SelectObject(hMemDC, hOld);
+    DeleteObject(hBmp);
+    DeleteDC(hMemDC);
+    return true;
+}
+
+static bool BlitCachedBGRA(HDC hdcDst, int x, int y, int w, int h, const std::vector<uint32_t>& bgra) {
+    AcquireSRWLockExclusive(&g_blitLock);
+    bool ok = false;
+    if (g_blitSurface.Ensure(hdcDst, w, h)) {
+        std::memcpy(g_blitSurface.bits, bgra.data(), (size_t)w * h * 4);
+        BLENDFUNCTION bf = {};
+        bf.BlendOp = AC_SRC_OVER;
+        bf.BlendFlags = 0;
+        bf.SourceConstantAlpha = 255;
+        bf.AlphaFormat = AC_SRC_ALPHA;
+        AlphaBlend(hdcDst, x, y, w, h, g_blitSurface.hdc, 0, 0, w, h, bf);
+        ok = true;
+    }
+    ReleaseSRWLockExclusive(&g_blitLock);
+    return ok;
+}
+
+static HRESULT DrawModeIcon(int slot, IImageList* pThis, IMAGELISTDRAWPARAMS* pimldp) {
+    IImageList_Draw_t origDraw = g_origDraw[slot];
+    if (!origDraw) return E_FAIL;
+
+    if (!g_inDesktopPaint || g_reentrantDraw || !pimldp || !pimldp->hdcDst) {
+        return origDraw(pThis, pimldp);
+    }
+
+    uint32_t gen = 0;
+    const Settings cfg = GetSettingsSnapshot(&gen);
+
+    // Strip shortcut arrows regardless of which icon mode is active.
+    UINT overlayBits = (pimldp->fStyle & ILD_OVERLAYMASK);
+    bool strippedArrow = false;
+    if (cfg.hideArrows) {
+        if (g_linkOverlayIdx <= 0) {
+            ResolveLinkOverlayIndex();
+        }
+        if (g_linkOverlayIdx > 0) {
+            if (overlayBits != 0 && (int)(overlayBits >> 8) == g_linkOverlayIdx) {
+                overlayBits = 0;
+                strippedArrow = true;
+            }
+            int linkImgIdx = GetCachedLinkImageIndex(pThis);
+            if (linkImgIdx >= 0 && pimldp->i == linkImgIdx) {
+                return S_OK;
+            }
+        }
+    }
+
+    if (cfg.iconMode == kModeOff) {
+        if (strippedArrow) {
+            IMAGELISTDRAWPARAMS clean = *pimldp;
+            clean.fStyle = (clean.fStyle & ~ILD_OVERLAYMASK);
+            return origDraw(pThis, &clean);
+        }
+        return origDraw(pThis, pimldp);
+    }
+
+    if (pimldp->i < 0 || (pimldp->fStyle & ILD_MASK)) {
+        return origDraw(pThis, pimldp);
+    }
+
+    int cx = pimldp->cx;
+    int cy = pimldp->cy;
+    if (cx <= 0 || cy <= 0) {
+        if (FAILED(pThis->GetIconSize(&cx, &cy))) {
+            return origDraw(pThis, pimldp);
+        }
+    }
+    if (cx < 8 || cy < 8 || cx > 512 || cy > 512) {
+        return origDraw(pThis, pimldp);
+    }
+
+    const IconKey key{ (uintptr_t)pThis, pimldp->i, cx, cy, overlayBits, gen };
+    const ULONGLONG now = GetTickCount64();
+
+    AcquireSRWLockShared(&g_iconCacheLock);
+    auto it = g_iconCache.find(key);
+    if (it != g_iconCache.end() && (now - it->second.createdTick) < kCacheTtlMs) {
+        if (it->second.empty) {
+            ReleaseSRWLockShared(&g_iconCacheLock);
+            return S_OK;
+        }
+        std::vector<uint32_t> cachedPixels = it->second.bgra;
+        ReleaseSRWLockShared(&g_iconCacheLock);
+        if (BlitCachedBGRA(pimldp->hdcDst, pimldp->x, pimldp->y, cx, cy, cachedPixels)) {
+            return S_OK;
+        }
+        return origDraw(pThis, pimldp);
+    }
+    ReleaseSRWLockShared(&g_iconCacheLock);
+
+    std::vector<uint32_t> nativePixels;
+    if (!CaptureNativeIconDIB(origDraw, pThis, pimldp, cx, cy, overlayBits, nativePixels)) {
+        return origDraw(pThis, pimldp);
+    }
+
+    CachedIcon rendered;
+    RenderModeIcon(nativePixels.data(), cx, cy, cfg, rendered);
+
+    AcquireSRWLockExclusive(&g_iconCacheLock);
+    if (g_iconCache.size() >= kMaxIconCacheEntries) {
+        g_iconCache.clear();
+    }
+    g_iconCache[key] = rendered;
+    ReleaseSRWLockExclusive(&g_iconCacheLock);
+
+    if (rendered.empty) {
+        return S_OK;
+    }
+
+    if (BlitCachedBGRA(pimldp->hdcDst, pimldp->x, pimldp->y, cx, cy, rendered.bgra)) {
+        return S_OK;
+    }
+    return origDraw(pThis, pimldp);
+}
+
+static void HookImageList(IImageList* piml) {
+    if (!piml || g_hookCount >= kMaxDrawHooks) return;
+    void** vtable = *(void***)piml;
+    if (!vtable || !vtable[8]) return;
+
+    void* target = vtable[8];
+    for (int i = 0; i < g_hookCount; ++i) {
+        if (g_hookTargets[i] == target) return;
+    }
+
+    int slot = g_hookCount;
+    void* hookFn = nullptr;
+    switch (slot) {
+        case 0: hookFn = (void*)&IImageList_Draw_Hook<0>; break;
+        case 1: hookFn = (void*)&IImageList_Draw_Hook<1>; break;
+        case 2: hookFn = (void*)&IImageList_Draw_Hook<2>; break;
+        case 3: hookFn = (void*)&IImageList_Draw_Hook<3>; break;
+        default: return;
+    }
+
+    if (Wh_SetFunctionHook(target, hookFn, (void**)&g_origDraw[slot])) {
+        g_hookTargets[slot] = target;
+        ++g_hookCount;
+    }
+}
+
+static void HookDesktopImageLists(HWND hDesktop) {
+    if (HMODULE hShell32 = GetModuleHandleW(L"shell32.dll")) {
+        auto pSHGetImageList = (HRESULT(WINAPI*)(int, REFIID, void**))
+            GetProcAddress(hShell32, "SHGetImageList");
+        if (pSHGetImageList) {
+            const int shils[] = { 0, 1, 2, 3, 4 };
+            for (int shil : shils) {
+                IImageList* piml = nullptr;
+                if (SUCCEEDED(pSHGetImageList(shil, kIID_IImageList, (void**)&piml)) && piml) {
+                    HookImageList(piml);
+                    piml->Release();
+                }
+            }
+        }
+    }
+
+    if (hDesktop) {
+        if (HMODULE hComCtl = GetModuleHandleW(L"comctl32.dll")) {
+            auto pQI = (HRESULT(WINAPI*)(HIMAGELIST, REFIID, void**))
+                GetProcAddress(hComCtl, "HIMAGELIST_QueryInterface");
+            if (pQI) {
+                const int lists[] = { LVSIL_NORMAL, LVSIL_SMALL };
+                for (int id : lists) {
+                    if (HIMAGELIST himl = ListView_GetImageList(hDesktop, id)) {
+                        IImageList* piml = nullptr;
+                        if (SUCCEEDED(pQI(himl, kIID_IImageList, (void**)&piml)) && piml) {
+                            HookImageList(piml);
+                            piml->Release();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Hiding label text during desktop draws while leaving size calculations alone.
+
+using DrawTextW_t = decltype(&DrawTextW);
+static DrawTextW_t DrawTextW_Orig = nullptr;
+static int WINAPI DrawTextW_Hook(HDC hdc, LPCWSTR lpchText, int cchText, LPRECT lprc, UINT format) {
+    if (g_inDesktopPaint && !(format & DT_CALCRECT) && ShouldSuppressDesktopText(lpchText, cchText)) {
+        return lprc ? MaxI(1, (int)(lprc->bottom - lprc->top)) : 1;
+    }
+    return DrawTextW_Orig(hdc, lpchText, cchText, lprc, format);
+}
+
+using DrawTextExW_t = decltype(&DrawTextExW);
+static DrawTextExW_t DrawTextExW_Orig = nullptr;
+static int WINAPI DrawTextExW_Hook(HDC hdc, LPWSTR lpchText, int cchText, LPRECT lprc,
+                                   UINT format, LPDRAWTEXTPARAMS lpdtp) {
+    if (g_inDesktopPaint && !(format & DT_CALCRECT) && ShouldSuppressDesktopText(lpchText, cchText)) {
+        return lprc ? MaxI(1, (int)(lprc->bottom - lprc->top)) : 1;
+    }
+    return DrawTextExW_Orig(hdc, lpchText, cchText, lprc, format, lpdtp);
+}
+
+using DrawThemeText_t = HRESULT (WINAPI*)(HANDLE, HDC, int, int, LPCWSTR, int, DWORD, DWORD, LPCRECT);
+static DrawThemeText_t DrawThemeText_Orig = nullptr;
+static HRESULT WINAPI DrawThemeText_Hook(HANDLE hTheme, HDC hdc, int iPartId, int iStateId,
+                                         LPCWSTR pszText, int cchText, DWORD dwTextFlags,
+                                         DWORD dwTextFlags2, LPCRECT pRect) {
+    if (g_inDesktopPaint && !(dwTextFlags & DT_CALCRECT) && ShouldSuppressDesktopText(pszText, cchText)) {
+        return S_OK;
+    }
+    return DrawThemeText_Orig(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, dwTextFlags2, pRect);
+}
+
+using DrawThemeTextEx_t = HRESULT (WINAPI*)(HANDLE, HDC, int, int, LPCWSTR, int, DWORD, LPRECT, const void*);
+static DrawThemeTextEx_t DrawThemeTextEx_Orig = nullptr;
+static HRESULT WINAPI DrawThemeTextEx_Hook(HANDLE hTheme, HDC hdc, int iPartId, int iStateId,
+                                           LPCWSTR pszText, int cchText, DWORD dwTextFlags,
+                                           LPRECT pRect, const void* pOptions) {
+    if (g_inDesktopPaint && !(dwTextFlags & DT_CALCRECT) && ShouldSuppressDesktopText(pszText, cchText)) {
+        bool calcRect = false;
+        if (pOptions) {
+            const auto* opts = reinterpret_cast<const MinimalDttOpts*>(pOptions);
+            if (opts->dwSize >= sizeof(MinimalDttOpts) && (opts->dwFlags & kDTT_CALCRECT)) {
+                calcRect = true;
+            }
+        }
+        if (!calcRect) {
+            return S_OK;
+        }
+    }
+    return DrawThemeTextEx_Orig(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, pRect, pOptions);
+}
+
+// Subclassing the desktop list so settings and DPI changes repaint cleanly.
+
+static LRESULT CALLBACK DesktopSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam,
+                                            LPARAM lParam, DWORD_PTR dwRefData) {
+    switch (uMsg) {
+        case kWmRefresh: {
+            ClearAllCaches();
+            int count = ListView_GetItemCount(hWnd);
+            if (count > 0) {
+                ListView_RedrawItems(hWnd, 0, count - 1);
+            }
+            InvalidateRect(hWnd, nullptr, TRUE);
+            return 0;
+        }
+        case WM_PAINT:
+        case WM_PRINTCLIENT: {
+            g_inDesktopPaint = true;
+            LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            g_inDesktopPaint = false;
+            return res;
+        }
+        case LVM_SETIMAGELIST: {
+            LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            ClearAllCaches();
+            return res;
+        }
+        case WM_SETTINGCHANGE:
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+        case WM_THEMECHANGED: {
+            ClearAllCaches();
+            InvalidateRect(hWnd, nullptr, TRUE);
+            break;
+        }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+using CreateWindowExW_t = decltype(&CreateWindowExW);
+static CreateWindowExW_t CreateWindowExW_Orig = nullptr;
+static HWND WINAPI CreateWindowExW_Hook(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
+                                        DWORD dwStyle, int X, int Y, int nWidth, int nHeight,
+                                        HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, PVOID lpParam) {
+    HWND hWnd = CreateWindowExW_Orig(dwExStyle, lpClassName, lpWindowName, dwStyle,
+                                     X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (hWnd && IsDesktopListView(hWnd)) {
+        g_desktopLv = hWnd;
+        WindhawkUtils::SetWindowSubclassFromAnyThread(hWnd, DesktopSubclassProc, 0);
+    }
+    return hWnd;
+}
+
+} // namespace WindowsIconStudio
+
+// Windhawk mod setup and teardown.
+
+BOOL Wh_ModInit() {
+    using namespace WindowsIconStudio;
+    LoadSettings();
+    ResolveLinkOverlayIndex();
+
+    WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook, &CreateWindowExW_Orig);
+
+    if (HMODULE hUser32 = GetModuleHandleW(L"user32.dll")) {
+        if (auto p = (DrawTextW_t)GetProcAddress(hUser32, "DrawTextW")) {
+            WindhawkUtils::SetFunctionHook(p, DrawTextW_Hook, &DrawTextW_Orig);
+        }
+        if (auto p = (DrawTextExW_t)GetProcAddress(hUser32, "DrawTextExW")) {
+            WindhawkUtils::SetFunctionHook(p, DrawTextExW_Hook, &DrawTextExW_Orig);
+        }
+    }
+
+    HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!hUxTheme) hUxTheme = LoadLibraryW(L"uxtheme.dll");
+    if (hUxTheme) {
+        if (auto p = (DrawThemeText_t)GetProcAddress(hUxTheme, "DrawThemeText")) {
+            WindhawkUtils::SetFunctionHook(p, DrawThemeText_Hook, &DrawThemeText_Orig);
+        }
+        if (auto p = (DrawThemeTextEx_t)GetProcAddress(hUxTheme, "DrawThemeTextEx")) {
+            WindhawkUtils::SetFunctionHook(p, DrawThemeTextEx_Hook, &DrawThemeTextEx_Orig);
+        }
+    }
+
+    HWND hDesktop = LocateDesktopListView();
+    g_desktopLv = hDesktop;
+    HookDesktopImageLists(hDesktop);
+    return TRUE;
+}
+
+void Wh_ModAfterInit() {
+    using namespace WindowsIconStudio;
+    HWND hDesktop = g_desktopLv ? g_desktopLv : LocateDesktopListView();
+    if (hDesktop && IsWindow(hDesktop)) {
+        g_desktopLv = hDesktop;
+        WindhawkUtils::SetWindowSubclassFromAnyThread(hDesktop, DesktopSubclassProc, 0);
+        PostMessageW(hDesktop, kWmRefresh, 0, 0);
+    }
+}
+
+void Wh_ModUninit() {
+    using namespace WindowsIconStudio;
+    DisableAllEffectsForUninit();
+    HWND hDesktop = g_desktopLv ? g_desktopLv : LocateDesktopListView();
+    if (hDesktop && IsWindow(hDesktop)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(hDesktop, DesktopSubclassProc);
+        InvalidateRect(hDesktop, nullptr, TRUE);
+    }
+    g_desktopLv = nullptr;
+    ClearAllCaches();
+
+    AcquireSRWLockExclusive(&g_blitLock);
+    g_blitSurface.Destroy();
+    ReleaseSRWLockExclusive(&g_blitLock);
+}
+
+BOOL Wh_ModSettingsChanged(BOOL* bReload) {
+    using namespace WindowsIconStudio;
+    *bReload = FALSE;
+    LoadSettings();
+    ClearAllCaches();
+    HWND hDesktop = g_desktopLv ? g_desktopLv : LocateDesktopListView();
+    if (hDesktop && IsWindow(hDesktop)) {
+        PostMessageW(hDesktop, kWmRefresh, 0, 0);
+    }
+    return TRUE;
+}
